@@ -100,7 +100,8 @@ or the request signature was rejected. The Postman Console shows the signed head
 ## Payment Methods
 
 Both payment collections have a **Payment Methods** folder for payments with any
-payment method from the merchant server (Faturana Yansıt, wallets, card):
+payment method from the merchant server (Faturana Yansıt, wallets, open banking,
+shopping loan, card):
 
 - `List Payment Methods` — `GET /api/v1/payments/methods`: the methods open for
   your account, in the order set in your form settings, each provider's
@@ -112,23 +113,69 @@ payment method from the merchant server (Faturana Yansıt, wallets, card):
   Checkout Form the buyer always picks the provider. A provider turned off only in
   the checkout form stays in the list and can be used through the API. When
   `method_mobile_billing_provider_code` is empty the request stores the first
-  Faturana Yansıt provider in it.
+  Faturana Yansıt provider in it; likewise the first bank of the open-banking
+  and shopping-loan rows' `banks[]` (`bankCode`, `bankName`, `providerCode`:
+  banks open in your connections' agreement permissions) and its provider
+  (`method_open_banking_provider_code` / `_bank_code`,
+  `method_shopping_loan_provider_code` / `_bank_code`).
 - `List Payment Methods - One Method` — the same list with
   `?paymentMethod=MOBILE_BILLING`: that method only, `{ methods: [] }` when it is
   not open, 400 `payment.method.unknown` for an unknown code.
 - `Direct Payment - Faturana Yansıt`, `- Wallet`, `- Card`, `- Card (3D Secure)`,
   `- Card Pre-authorization` — `POST /api/v1/payments/direct/payment`, each with an
   `Idempotency-Key`. The body has `paymentMethod` and only that method's block.
+- `Direct Payment - Open Banking` and `- Shopping Loan` — the `openBanking` /
+  `shoppingLoan` block with `providerCode` and `bankCode` (the bank the buyer
+  chose from `banks[]`). `providerCode` is optional: without it the platform
+  picks a connected provider that offers the bank; a bank not open in any
+  connection is `422 payment.method.bank_not_enabled`. The answer is `202` with a `REDIRECT`
+  action. The shopping loan sends `basketItems` (required, 1 to 100 items, each
+  with `productCategory`; a `GOLD` item is refused). While the bank decides you
+  may receive the `payment.provider_pending` webhook: do not deliver the order
+  until `payment.captured`. A shopping loan can be refunded in full or in part;
+  open banking has no refund or void.
 - `Resend Payment Action` and `Confirm Payment Action` —
   `POST /api/v1/payments/{paymentId}/actions/{actionId}/resend|confirm`.
 
 Run order: List → Faturana Yansıt → (Resend) → Confirm. The folder stores
 `data.action.id` in `payment_action_id` (the collection stores `paymentId` in
 `payment_id`); put the code the buyer received in `payment_otp` before Confirm.
-For the card 3D Secure request, open `payment_action_redirect_url` in a browser.
+For the card 3D Secure, open-banking and shopping-loan requests, open
+`payment_action_redirect_url` (the latest `REDIRECT` page) in a browser.
 Set `method_gsm_number` (the line to bill) and `method_wallet_provider_code` (from
 the list) in the environment. The Faturana Yansıt example sends
 `method_mobile_billing_provider_code`, the provider your buyer picked.
+
+## Routing Pin
+
+Pin a payment to a provider and/or one of your connections with
+`routing: { providerCode?, credentialId?, mode? }`. `mode` is `PREFER` (the
+default: the target first, then normal routing, answer `routing.outcome:
+FALLBACK` with a `reason`) or `STRICT` (only the target; when it cannot take the
+payment, `422 payment.routing.pin_not_eligible` with `details.reason` and no
+charge). The same object goes into checkout and marketplace intents, split
+payment legs, payment link creation, subscriptions and the installment quote.
+Non-card methods keep the block's `providerCode` strict; `BANK_TRANSFER` takes
+no `routing`.
+
+- `List Payment Connections` — `GET /api/v1/payments/connections` (signed): your
+  connections with `credentialId`, `providerCode`, `displayName`, methods,
+  environment, status and 2D/3D support. Stores the first row in
+  `routing_credential_id` and `routing_provider_code` when they are empty. Keep
+  the ids in your configuration; they do not change.
+- `List Payment Connections - Card` — `?paymentMethod=CARD`.
+- `Direct Payment - Card (Routing Pin, STRICT)` — one connection, no failover.
+- `Direct Payment - Card (Routing Pin, PREFER)` — a provider, with fallback.
+- `Create Checkout Intent (Routing Pin)` — the pin is stored on the intent; the
+  browser never sees it.
+- `Installment Options (Routing Pin)` — the quote is bound to the pin (charge with
+  the same `routing`, otherwise `422 installment.quote.pin_mismatch`).
+- `Create Payment Link (Routing Pin)` — every payment of the link uses the pin
+  (`checkout.routing`; an update changes it with the whole `checkout`).
+
+Run order: List → the pinned requests. A pinned payment's answer carries
+`data.routing` (`requested`, `outcome`, `reason`); a payment without a pin has
+no `routing` field.
 
 ## Split Payments
 
@@ -211,6 +258,27 @@ platform features; every endpoint that takes basket items accepts it, and so
 does a payment link item. An unknown value is answered with 400; leave it out
 and nothing changes.
 
+## Order Details
+
+Every payment request carries the order details the gateway requires: `buyer`,
+`billingAddress` and `basketItems` (at least one item); a basket with a
+`PHYSICAL` item also carries `shippingAddress`. This holds for the checkout
+intents, every `direct/payment` method, the split payments, card storage
+(`POST /payments/cards`: buyer and billing address only) and the card top-up
+(`POST /wallet/topups/card`: buyer and billing address). A missing field is
+answered with `400 payment.order.field_required`, an invalid one with
+`400 payment.order.field_invalid`; `details.field` names the first failing path
+(`buyer.email`, `shippingAddress` …) and `details.fields` all of them.
+
+- `buyer`: `name`, `surname`, `identityNumber` (Turkish ID or passport number),
+  `email` (ASCII), `gsmNumber`, `city`, `country`, `zipCode`, `ip` (the buyer's
+  browser IPv4/IPv6 address). On a checkout intent `ip` is optional: the Lunixi
+  form takes it from the buyer's browser.
+- `billingAddress` / `shippingAddress`: `contactName`, `address`, `city`,
+  `country`, `zipCode`.
+
+The examples use synthetic values; replace them with your buyer's details.
+
 ## Payment Links
 
 Both payment collections have a **Payment Links** folder for
@@ -260,11 +328,11 @@ it into `payment_id`.
 ## Wallet
 
 Both payment collections have a **Wallet** folder for the merchant wallet API
-(`/api/v1/wallet/*`): one request per route, 60 in all, in sub-folders by area
+(`/api/v1/wallet/*`): one request per route, 65 in all, in sub-folders by area
 and in run order: Programs, End users, Wallets & accounts, Deposits, Corporate,
 Fees, Transfers W2W, Transfers IBAN, Bank withdrawals, Operations, Top-ups,
-Payments, QR, Bulk payouts, End-user lifecycle. The folder is the same in both
-collections.
+Payments, QR, Bulk payouts, Customer Sessions, End-user lifecycle. The folder is
+the same in both collections.
 
 - **Signed on every request**, reads included: every wallet route is behind
   `SignatureGuard`. The collection signs every gateway request (see
@@ -283,6 +351,7 @@ collections.
   | `wallet:bulk:create` | corporate accounts, employee import and offboard, create and reject bulk payouts |
   | `wallet:bulk:approve` | submit, approve, process and retry bulk payouts |
   | `wallet:enduser:kyc-override` | update the KYC level |
+  | `wallet:customer-session:create` | customer sessions (start, resend, complete, refresh, revoke); grants no money permission |
 
   Payment request and collect also need a **wallet terminal bound to the signing
   key** (`403 WALLET_TERMINAL_*` without one).
@@ -325,6 +394,26 @@ collections.
   is last on purpose: a frozen end user cannot move money, and the merchant API
   has no unfreeze.
 - `Get QR Image` answers an image (`image/svg+xml` or `image/png`), not JSON.
+- **Customer Sessions** (merchant-vouched customer session): `Create End User`
+  sends `customerContact.email` (`wallet_customer_email`), which pins the address
+  the code goes to. `Start Customer Session` stores `wallet_customer_challenge_id`;
+  set `wallet_customer_session_code` to the code the customer received (and
+  `wallet_customer_new_password` on first activation; remove `newPassword` from
+  the body when an activated customer signs in again), then `Complete Customer
+  Session` stores `wallet_customer_access_token` and
+  `wallet_customer_refresh_token`. `Refresh Customer Session` rotates them (send a
+  refresh token once: a rotated one sent again revokes the session). The
+  **Portal (BFF)** example (`Get My Wallet (BFF session)`, `GET
+  /api/portal/v1/wallet/me`) replaces the merchant token with
+  `Bearer {{wallet_customer_access_token}}` and is still signed by the
+  collection script with the same key. `Start Wallet E-mail Change (BFF
+  session)` (`POST /api/portal/v1/wallet/auth/email-change`, `Idempotency-Key`
+  16-64 of `[A-Za-z0-9_-]`) sends `wallet_customer_new_email` and the wallet
+  password (`wallet_customer_new_password`); a code goes to the current
+  address, then `/current` and `/complete` (described on the request) finish
+  it and end the customer's sessions (`reauthRequired: true`). `Revoke
+  Customer Session Access` runs last in the folder. The platform picks the code
+  channel; no channel is sent.
 
 ## Bank Accounts
 
@@ -368,7 +457,7 @@ request carries example responses (fake, masked values).
 Both payment collections have a **Sanction** folder for `/api/v1/sanction`, one
 request per API-key route (the Node SDK's `SANCTION_ROUTES`,
 `node/src/sanction/sanction-values.js`): Screen Name, Screen Wallet, Screen
-Account, Screen Transaction, Screen Public Procurement Ban, Screen Adverse Media,
+Website, Screen Account, Screen Transaction, Screen Public Procurement Ban, Screen Adverse Media,
 Evaluate Behavioral Alert, List Screening History, Register Monitoring, List
 Monitoring Alerts, List Monitored Entities, List Monitoring Matches, Get Dataset
 Freshness, Search Entities, Get Entity Profile, Get Entity Graph, Get Indirect
@@ -387,6 +476,14 @@ in the bodies are fictional.
   Turkish KİK list is unpublished (`uncoveredSources`).
 - **Ids:** the top-level `requestId` is the HTTP request's;
   `data.screeningRequestId` is the screening's.
+- **Country risk:** Screen Name sends `nationality` (also `residenceCountry` for a
+  person, `registrationCountry` for an organization; ISO 3166-1 alpha-2), compared
+  only with the FATF and EU country risk lists. `data.jurisdictionRisk` reports
+  the result; a country on the FATF call-for-action list turns an `allow` into a
+  `review`, the other lists are information only, and a country never blocks.
+- **Screen Website** compares the host of a website with the websites on the
+  lists: the listed host itself (`EXACT_HOST`) or a subdomain of it
+  (`PARENT_DOMAIN`). The decision is `review` or `allow`.
 - **Chained variables:** `Screen Name` stores `data.screeningRequestId` in
   `sanction_screening_request_id` and, when `sanction_entity_id` is empty, the
   first match's `entityId`; `Search Entities` fills `sanction_entity_id` when it
@@ -394,6 +491,20 @@ in the bodies are fictional.
 - Not in the folder: the screening report PDF (panel session only), adding
   deny-list entries, analyst decisions and case assignment (permissions an API
   key does not carry) and the list-source syncs.
+- **Bulk Screening** subfolder (`/api/v1/sanction/lists`, `/api/v1/sanction/batches`):
+  List Screening Lists, Create Batch, Create Upload Session, Complete Upload, Set
+  Column Mapping, Append Rows, Get Validation, Get Estimate, Submit Batch, Get
+  Batch, List Batches, List Results, Get Result Row, Get Report URL, Cancel
+  Batch, Erase Batch, Get Erasure Certificate. Writes need
+  `sanction:batch_screen` and send `X-Actor-Id: {{sanction_actor_id}}` (set it
+  to the person acting); reads need `sanction:batch_view`. Create Batch sends a
+  stable `Idempotency-Key` (`sanction-batch-create:{{order_id}}`) and stores
+  `sanction_batch_id`; Create Upload Session stores `sanction_upload_id`; Get
+  Estimate stores `sanction_estimate_amount_minor`, which Submit Batch confirms.
+  Use either the file path (upload session → PUT each part to its signed URL
+  outside Postman, without an `Authorization` header → set
+  `sanction_upload_part_etag` to the part's `ETag` → Complete Upload → Set
+  Column Mapping) or Append Rows for one job.
 
 ## Insurance
 
@@ -666,12 +777,15 @@ answered, and that the folders are the same in both collections with their
 variables declared in both environment templates.
 For the Sanction folder it reads the Node SDK's `SANCTION_ROUTES`,
 `SANCTION_NESTED_FIELDS` and `SANCTION_VALUE_SETS` and checks, per collection:
-exactly one request per route, every request carrying the minted access token and
-no `Idempotency-Key`, only query and body fields the route takes with the required
-ones (and one of each `anyOf` group) present, nested parties, accounts and
-identifiers and value sets (risk domains, modes, subject types) as the SDK checks
-them, that the entity requests use the entity and screening ids the screening
-answered while `payment_id` stays untouched, that the example responses use the
+exactly one request per route (the Bulk Screening subfolder included), every
+request carrying the minted access token, an `Idempotency-Key` only on Create
+Batch and `X-Actor-Id` only on the bulk screening writes, only query and body
+fields the route takes with the required ones (and one of each `anyOf` group)
+present, nested parties, accounts, identifiers, rows, parts and list scope and
+value sets (risk domains, modes, subject types) as the SDK checks them, that the
+entity requests use the entity and screening ids the screening answered and the
+bulk screening requests the job, upload id and estimate the folder chained while
+`payment_id` stays untouched, that the example responses use the
 gateway envelope with `sanction.*` codes, and that the folder is the same in both
 collections with its variables declared in both environment templates.
 For the Insurance folder it checks, per collection: every Merchant API insurance route

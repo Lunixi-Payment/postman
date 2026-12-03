@@ -143,6 +143,10 @@ function createRequest(item) {
 function httpSend({ method, url, headers, body }) {
   return new Promise((resolve, reject) => {
     const target = new URL(url);
+    // Like Postman, a body is framed by Content-Length (Node would send a DELETE body unframed).
+    if (body && !Object.keys(headers).some((key) => key.toLowerCase() === 'content-length')) {
+      headers = { ...headers, 'Content-Length': Buffer.byteLength(body) };
+    }
     const request = http.request({
       host: target.hostname,
       port: target.port,
@@ -338,7 +342,7 @@ async function startGateway(publicKey, storageUrl) {
         return reply(200, { data: { access_token: token, expires_in: 3600 } });
       }
       const bearer = issuedTokens.has(String(req.headers.authorization || '').replace(/^Bearer /, ''));
-      received.push({ method: req.method, url: req.url, raw, verdict, bearer, idempotencyKey: req.headers['idempotency-key'] });
+      received.push({ method: req.method, url: req.url, raw, verdict, bearer, authorization: req.headers.authorization, idempotencyKey: req.headers['idempotency-key'], actorId: req.headers['x-actor-id'] });
       if (verdict !== 'OK') return reply(401, { code: verdict, data: {} });
       // Link images (contract §3.2): the upload target is a presigned URL on the storage stand-in.
       if (req.method === 'POST' && req.url === '/api/v1/payments/links/images') {
@@ -415,6 +419,17 @@ function methodReply(method, url, raw, issued) {
     const methods = [
       { paymentMethod: 'MOBILE_BILLING', blockName: 'mobileBilling', providerSelection: 'OPTIONAL', providerSelectionMode: 'PLATFORM', providers: [{ providerCode: 'PAYCELL_MOBILE_BILLING', splitEligible: true, splitBehavior: 'CAPTURE_IRREVERSIBLE' }], splitEligible: true, splitBehavior: 'CAPTURE_IRREVERSIBLE' },
       { paymentMethod: 'WALLET', blockName: 'wallet', providerSelection: 'REQUIRED', providerSelectionMode: 'BUYER', providers: [] },
+      ...[['OPEN_BANKING', 'openBanking'], ['SHOPPING_LOAN', 'shoppingLoan']].map(([paymentMethod, blockName]) => ({
+        paymentMethod, blockName, providerSelection: 'OPTIONAL', providerSelectionMode: 'BUYER', splitEligible: false, splitBehavior: null,
+        providers: [{ providerCode: 'COMPAY', splitEligible: false, splitBehavior: null, inputFields: [
+          { key: 'bankCode', type: 'SELECT', required: true, options: [{ value: '0062', label: { tr: 'Banka A', en: 'Bank A' } }, { value: '0046', label: { tr: 'Banka B', en: 'Bank B' } }] },
+        ] }],
+      })),
+      // Para Transferi: banks come from the merchant's collection accounts; the block takes no providerCode.
+      { paymentMethod: 'BANK_TRANSFER', blockName: 'bankTransfer', providerSelection: 'OPTIONAL', providerSelectionMode: 'PLATFORM', splitEligible: false, splitBehavior: null,
+        providers: [{ providerCode: 'EXAMPLE_PROVIDER', splitEligible: false, splitBehavior: null, inputFields: [
+          { key: 'bankCode', type: 'SELECT', required: true, options: [{ value: '0062', label: { tr: 'Banka A', en: 'Bank A' } }, { value: '9999', label: { tr: 'Diğer bankalar', en: 'Other banks' } }] },
+        ] }] },
     ];
     const only = new URL(url, 'http://stand-in').searchParams.get('paymentMethod');
     return { status: 200, data: { methods: only === null ? methods : methods.filter((entry) => entry.paymentMethod === only) } };
@@ -426,8 +441,28 @@ function methodReply(method, url, raw, issued) {
     // Senetle Ödeme: the notes are issued at once; no buyer action.
     if (body.paymentMethod === 'PROMISSORY_NOTE') return { status: 200, data: { ...base, status: 'CAPTURED', providerCode: 'EXAMPLE_PROVIDER' } };
     if (body.paymentMethod === 'CARD' && body.force3D !== true) return { status: 200, data: { ...base, status: body.preauth ? 'AUTHORIZED' : 'CAPTURED' } };
-    const action = body.paymentMethod === 'CARD'
-      ? open(paymentId, 'REDIRECT', { redirect: { url: `https://api-gateway.lunixi.com/api/v1/payments/3ds/${paymentId}` } })
+    // Para Transferi: the transfer instruction to show the buyer (DISPLAY); no confirm.
+    if (body.paymentMethod === 'BANK_TRANSFER') {
+      const expiresAt = new Date(Date.now() + 86400000).toISOString();
+      const action = open(paymentId, 'DISPLAY', { bankTransfer: {
+        bankCode: body.bankTransfer.bankCode, bankName: 'Banka A', holderName: 'ÖRNEK TİCARET A.Ş.', iban: 'TR000006200000000000000001',
+        amountMinor: body.amount, currency: body.currency, paymentCode: 'LNXK7Q3P9', expiresAt, otherBank: body.bankTransfer.bankCode === '9999',
+      } });
+      return { status: 202, data: { ...base, status: 'PROCESSING', action } };
+    }
+    // Ödeme İste (Request to Pay): OPEN_BANKING with the buyer's IBAN; the bank app approves (APP_APPROVAL).
+    if (body.paymentMethod === 'OPEN_BANKING' && typeof body.openBanking?.iban === 'string') {
+      const action = open(paymentId, 'APP_APPROVAL', { appApproval: {
+        bankCode: '0062', bankName: 'Banka A', maskedIban: 'TR00 **** **** **** **** 0001', expiresAt: new Date(Date.now() + 600000).toISOString(),
+      } });
+      return { status: 202, data: { ...base, status: 'INITIATED', action } };
+    }
+    // Open banking and shopping loan send the buyer to the provider's page.
+    const redirectPage = body.paymentMethod === 'CARD'
+      ? `https://api-gateway.lunixi.com/api/v1/payments/3ds/${paymentId}`
+      : ['OPEN_BANKING', 'SHOPPING_LOAN'].includes(body.paymentMethod) ? `https://api-gateway.lunixi.com/api/v1/payments/launch/${paymentId}` : null;
+    const action = redirectPage
+      ? open(paymentId, 'REDIRECT', { redirect: { url: redirectPage } })
       : open(paymentId, 'OTP', { otp: { maskedTarget: '+90532***0001' } });
     return { status: 202, data: { ...base, status: 'INITIATED', action } };
   }
@@ -558,6 +593,14 @@ const WALLET_ENVIRONMENT = {
   wallet_qr_id: '20000000-0000-4000-8000-000000000009',
   wallet_qr_payload: 'stale-payload',
   wallet_bulk_batch_id: '20000000-0000-4000-8000-00000000000a',
+  wallet_customer_email: 'customer@example.com',
+  wallet_customer_new_email: 'customer.new@example.com',
+  wallet_client_instance_id: 'postman-instance-0001',
+  wallet_customer_challenge_id: '20000000-0000-4000-8000-00000000000d',
+  wallet_customer_session_code: '483920',
+  wallet_customer_new_password: 'postman-wallet-pass',
+  wallet_customer_access_token: 'at_cust_stale',
+  wallet_customer_refresh_token: 'at_custr_stale',
 };
 function walletReply(method, route, issued) {
   const twoStep = (label, idField) => {
@@ -586,6 +629,21 @@ function walletReply(method, route, issued) {
   if (key === 'POST /qr') return { status: 201, data: { id: WALLET_IDS.qr, qrType: 'P2P_DYNAMIC', payload: WALLET_IDS.qrPayload } };
   if (key === 'POST /bulk-payouts') return { status: 201, data: { batch: { id: WALLET_IDS.batch, status: 'DRAFT' } } };
   if (/^GET \/qr\/[^/]+\/image$/.test(key)) return { svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"/>' };
+  // Customer session (contract: gateway wallet-customer-session.service.ts). Resend keeps the
+  // challenge; complete and refresh rotate the token pair, so a stale token is caught.
+  if (key === 'POST /customer-sessions' || key === 'POST /customer-sessions/resend') {
+    const previous = issued.filter((step) => step.route === 'POST /customer-sessions').pop();
+    const challengeId = key === 'POST /customer-sessions' || !previous ? crypto.randomUUID() : previous.challengeId;
+    issued.push({ route: key, challengeId });
+    return { status: 200, data: { challengeId, destinationMasked: 'c*******@example.com', deliveryChannel: 'EMAIL', expiresAt: new Date(Date.now() + 600000).toISOString(), codeLength: 6, resendAvailableAt: null, passwordSetupRequired: true, otpPurpose: 'MERCHANT_LOGIN' } };
+  }
+  if (key === 'POST /customer-sessions/complete' || key === 'POST /customer-sessions/refresh') {
+    const pair = { accessToken: `at_cust_${crypto.randomBytes(8).toString('hex')}`, refreshToken: `at_custr_${crypto.randomBytes(8).toString('hex')}` };
+    issued.push({ route: key, ...pair });
+    const tokens = { tokenType: 'Bearer', ...pair, sessionId: 'cs_lock', expiresIn: 900, refreshExpiresAt: Math.floor(Date.now() / 1000) + 2592000 };
+    return { status: 200, data: key.endsWith('/complete') ? { authenticated: true, ...tokens, activated: true, customer: { status: 'ACTIVE', phoneVerified: false, emailVerified: true } } : tokens };
+  }
+  if (key === 'DELETE /customer-sessions') return { status: 200, data: { revoked: true } };
   // Any other wallet route: an object answer that carries an `id`, as most reads do.
   return { status: 200, data: { id: crypto.randomUUID() } };
 }
@@ -599,11 +657,17 @@ const BANK_IDS = {
   transfer: '30000000-0000-4000-8000-000000000004',
   quote: '30000000-0000-4000-8000-000000000005',
   order: '30000000-0000-4000-8000-000000000006',
+  recipient: '30000000-0000-4000-8000-000000000007',
 };
 function bankConnectReply(method, route) {
   const lastPage = { hasMore: false, nextCursor: null, totalCount: null };
   // Bank Transfers folder (contract: gateway bank-connect-transfer.mapper.ts / gateway service).
   if (method === 'POST' && route === '/transfers') return { status: 201, data: { transfer: { id: BANK_IDS.transfer, status: 'SUBMITTED' }, stepUp: null, replayed: false } };
+  if (method === 'POST' && route === '/transfers/preview') return { status: 200, data: { rail: 'FAST', arrival: 'INSTANT', fastStatus: 'ACTIVE', notes: [] } };
+  if (method === 'POST' && route === '/transfer-recipients') return { status: 201, data: { recipientId: BANK_IDS.recipient, ibanMasked: 'TR00 **** **** **** **** **01 46' } };
+  if (method === 'PATCH' && route.startsWith('/transfer-recipients/')) return { status: 200, data: { recipientId: route.split('/')[2] } };
+  if (method === 'DELETE' && route.startsWith('/transfer-recipients/')) return { status: 200, data: { deleted: true } };
+  if (method === 'GET' && route === '/transfer-recipients') return { status: 200, data: { items: [] }, pageInfo: lastPage };
   if (method === 'POST' && route === '/fx/quotes') return { status: 201, data: { id: BANK_IDS.quote, validForSeconds: 80 } };
   if (method === 'POST' && route === '/fx/orders') return { status: 201, data: { order: { id: BANK_IDS.order, status: 'SUBMITTED' }, replayed: false } };
   if (['/transfers', '/fx/orders'].includes(route)) return { status: 200, data: { items: [] }, pageInfo: lastPage };
@@ -631,6 +695,7 @@ const BANK_TRANSFER_ENVIRONMENT = {
   bank_transfer_id: '',
   bank_fx_quote_id: '',
   bank_fx_order_id: '',
+  bank_recipient_id: '',
 };
 
 // Sanction answers (contract: gateway sanction.service.ts, under the envelope's `data`). The
@@ -641,8 +706,24 @@ const SANCTION_IDS = {
   matched: 'NK-lock-matched',
   searched: 'NK-lock-searched',
   pinned: 'NK-lock-pinned',
+  batch: '40000000-0000-4000-8000-0000000000b1',
+  upload: 'upload-lock-1',
+  estimateAmountMinor: '1500',
+  actor: 'analyst.postman',
+  etag: 'etag-lock-1',
 };
 function sanctionReply(method, route) {
+  // Bulk screening (gateway sanction-batch-gateway.service.ts): the job, the upload session and
+  // the estimate are what the folder chains.
+  if (method === 'POST' && route === '/batches') {
+    return { code: 'sanction.batch.created', data: { batch: { batchId: SANCTION_IDS.batch, status: 'DRAFT' } } };
+  }
+  if (method === 'POST' && /^\/batches\/[^/]+\/upload-session$/.test(route)) {
+    return { code: 'sanction.batch.upload_session.created', data: { uploadId: SANCTION_IDS.upload, partSize: 33554432, parts: [{ partNo: 1, url: 'https://storage.example.com/x', bytes: 2048 }] } };
+  }
+  if (method === 'GET' && /^\/batches\/[^/]+\/estimate$/.test(route)) {
+    return { code: 'sanction.batch.estimate.computed', data: { estimateRows: 2, estimateAmountMinor: SANCTION_IDS.estimateAmountMinor, unitFeeMinor: '750', currency: 'TRY', pricingSource: 'PLAN_UNIT_FEE' } };
+  }
   if (method === 'POST' && route === '/screening/name') {
     return {
       code: 'sanction.screen_name.completed',
@@ -657,6 +738,11 @@ function sanctionReply(method, route) {
 const SANCTION_ENVIRONMENT = {
   sanction_screening_request_id: '',
   sanction_entity_id: '',
+  sanction_actor_id: SANCTION_IDS.actor,
+  sanction_batch_id: '',
+  sanction_upload_id: '',
+  sanction_upload_part_etag: SANCTION_IDS.etag,
+  sanction_estimate_amount_minor: '',
 };
 
 // Insurance answers (contract §2.8: gateway insurance-json.mapper.ts, under the envelope's
@@ -1040,6 +1126,11 @@ for (const profile of ['standalone', 'local-signer']) {
       assert.equal(gateway.received.length, gatewayBound.length, 'every gateway request reached the stand-in');
       for (const hit of gateway.received) {
         assert.equal(hit.verdict, 'OK', `${hit.method} ${hit.url}`);
+        // The wallet portal example carries the customer session token instead (and the signature).
+        if (hit.url.startsWith('/api/portal/v1/wallet/')) {
+          assert.match(String(hit.authorization), /^Bearer at_cust_/, `${hit.method} ${hit.url} carries the customer access token`);
+          continue;
+        }
         assert.ok(hit.bearer, `${hit.method} ${hit.url} carries the minted access token`);
       }
       for (const stepUp of STEP_UP_TARGETS) {
@@ -1113,9 +1204,9 @@ for (const profile of ['standalone', 'local-signer']) {
 
 // The gateway validates bodies with forbidNonWhitelisted: a key outside the DTO is a
 // 400. The field list is the SDK's, so the collection and the SDKs cannot drift apart.
-const { PAYMENT_LINK_SPEC_FIELDS } = require('../../node/src/payment/payment-link-values');
+const { PAYMENT_LINK_SPEC_FIELDS, PAYMENT_LINK_CREATE_ONLY_FIELDS } = require('../../node/src/payment/payment-link-values');
 const LINK_BODY_FIELDS = {
-  'POST /api/v1/payments/links': new Set(['environment', ...PAYMENT_LINK_SPEC_FIELDS]),
+  'POST /api/v1/payments/links': new Set([...PAYMENT_LINK_CREATE_ONLY_FIELDS, ...PAYMENT_LINK_SPEC_FIELDS]),
   'PATCH /api/v1/payments/links/:id': new Set(['expectedRowVersion', ...PAYMENT_LINK_SPEC_FIELDS]),
   'POST /api/v1/payments/links/:id/pause': new Set(['expectedRowVersion', 'reason']),
   'POST /api/v1/payments/links/:id/resume': new Set(['expectedRowVersion', 'reason']),
@@ -1300,9 +1391,16 @@ function walletFolder(collection) {
   return folder;
 }
 
+// The Customer Sessions folder carries the portal requests (`/api/portal/v1/wallet/me` and
+// `/api/portal/v1/wallet/auth/email-change`, the customer's own routes): they are not
+// WALLET_ROUTES routes and are checked on their own.
+function isPortalEntry(entry) {
+  return /^\{\{base_url\}\}\/api\/portal\//.test(createRequest(entry.item).url);
+}
+
 function walletEntries(collection) {
   const folder = walletFolder(collection);
-  return requestItems(folder.item, [folder]);
+  return requestItems(folder.item, [folder]).filter((entry) => !isPortalEntry(entry));
 }
 
 // `{{base_url}}/api/v1/wallet/end-users/{{wallet_end_user_id}}?…` → `getEndUser`. Path
@@ -1351,7 +1449,7 @@ test('every wallet variable the folder uses is declared in both environment temp
     const declared = JSON.parse(fs.readFileSync(path.join(POSTMAN_DIR, file), 'utf8')).values;
     const names = new Set(declared.map((variable) => variable.key));
     assert.deepEqual([...used].filter((name) => !names.has(name)), [], `${profile} template`);
-    for (const secret of ['wallet_integrity_hash', 'wallet_nonce', 'wallet_payment_code']) {
+    for (const secret of ['wallet_integrity_hash', 'wallet_nonce', 'wallet_payment_code', 'wallet_customer_session_code', 'wallet_customer_new_password', 'wallet_customer_access_token', 'wallet_customer_refresh_token']) {
       assert.equal(declared.find((variable) => variable.key === secret).type, 'secret', `${profile}: ${secret} is a secret`);
     }
   }
@@ -1456,6 +1554,22 @@ for (const profile of ['standalone', 'local-signer']) {
       for (const name of ['getBulkPayout', 'submitBulkPayout', 'approveBulkPayout', 'processBulkPayout']) {
         assert.ok(hitOf(name).url.startsWith(`/api/v1/wallet/bulk-payouts/${WALLET_IDS.batch}`), `${name} targets the created batch`);
       }
+      // Customer session: Create End User pins the contact; each step uses what the one before answered.
+      assert.deepEqual(bodyOf('createEndUser').customerContact, { email: WALLET_ENVIRONMENT.wallet_customer_email });
+      const target = { programId: WALLET_IDS.program, externalCustomerId: WALLET_ENVIRONMENT.wallet_external_customer_id, clientInstanceId: WALLET_ENVIRONMENT.wallet_client_instance_id };
+      const started = gateway.walletIssued.find((step) => step.route === 'POST /customer-sessions');
+      const completed = gateway.walletIssued.find((step) => step.route === 'POST /customer-sessions/complete');
+      const refreshed = gateway.walletIssued.find((step) => step.route === 'POST /customer-sessions/refresh');
+      assert.deepEqual(bodyOf('startCustomerSession'), { ...target, clientLabel: 'Mağaza: example.com', locale: 'tr' });
+      assert.deepEqual(bodyOf('resendCustomerSession'), { ...target, challengeId: started.challengeId, locale: 'tr' });
+      assert.deepEqual(bodyOf('completeCustomerSession'), { ...target, challengeId: started.challengeId, code: WALLET_ENVIRONMENT.wallet_customer_session_code, newPassword: WALLET_ENVIRONMENT.wallet_customer_new_password });
+      assert.deepEqual(bodyOf('refreshCustomerSession'), { refreshToken: completed.refreshToken }, 'refresh sends the refresh token complete answered');
+      assert.equal(store.get('wallet_customer_access_token'), refreshed.accessToken);
+      assert.equal(store.get('wallet_customer_refresh_token'), refreshed.refreshToken);
+      assert.ok(routes.indexOf('refreshCustomerSession') < routes.indexOf('revokeCustomerSession'), 'revoke runs after the session is used');
+      const revoke = new URL(hitOf('revokeCustomerSession').url, 'http://stand-in');
+      assert.equal(revoke.pathname, '/api/v1/wallet/customer-sessions');
+      assert.deepEqual(Object.fromEntries(revoke.searchParams), { ...target, reason: 'WALLET_DETACHED' });
       assert.equal(hitOf('freezeEndUser').url, `/api/v1/wallet/end-users/${WALLET_IDS.endUser}/freeze`);
       assert.equal(routes[routes.length - 1], 'freezeEndUser', 'freeze runs last: a frozen end user cannot move money');
 
@@ -1505,6 +1619,54 @@ for (const profile of ['standalone', 'local-signer']) {
 
     const payment = runTests('GET', 'https://api-gateway.lunixi.com/api/v1/payments/pi_new', { data: { id: 'pi_new' } }, [collection]);
     assert.equal(payment.get('payment_id'), 'pi_new', 'payment responses still chain payment_id');
+
+    const session = runTests('POST', 'https://api-gateway.lunixi.com/api/v1/wallet/customer-sessions/complete',
+      { data: { accessToken: 'at_cust_1', refreshToken: 'at_custr_1', sessionId: 'cs_1', id: 'not_a_payment' } }, [collection, folder]);
+    assert.deepEqual(['wallet_customer_access_token', 'wallet_customer_refresh_token'].map((k) => session.get(k)), ['at_cust_1', 'at_custr_1']);
+    const portal = runTests('GET', 'https://api-gateway.lunixi.com/api/portal/v1/wallet/me', { data: { id: 'ci_1', token: 'x' } }, [collection]);
+    assert.equal(portal.get('payment_id'), 'pi_original', 'a portal wallet answer is not a payment');
+    assert.equal(portal.get('checkout_token'), 'ct_original');
+  });
+
+  test(`${profile}: the customer session portal example sends the customer Bearer token and the signature`, async () => {
+    const { gateway, environment, teardown } = await setUp(profile);
+    try {
+      const collection = loadCollection(profile);
+      const folder = walletFolder(collection);
+      const sessions = folder.item.find((node) => node.name === 'Customer Sessions');
+      assert.ok(sessions, 'the Wallet folder has a Customer Sessions folder');
+      assert.deepEqual(sessions.item.map((node) => node.name), [
+        'Start Customer Session', 'Resend Customer Session Code', 'Complete Customer Session',
+        'Refresh Customer Session', 'Portal (BFF)', 'Revoke Customer Session Access',
+      ]);
+      const entries = requestItems(sessions.item, [folder, sessions]);
+      const portalEntries = entries.filter(isPortalEntry);
+      assert.deepEqual(portalEntries.map((entry) => entry.item.name), ['Get My Wallet (BFF session)', 'Start Wallet E-mail Change (BFF session)']);
+      for (const { item: portalItem } of portalEntries) {
+        assert.equal(portalItem.request.auth.type, 'bearer', portalItem.name);
+        assert.equal(portalItem.request.auth.bearer[0].value, '{{wallet_customer_access_token}}', portalItem.name);
+        assert.ok(!(portalItem.request.header || []).some((h) => h.key.toLowerCase() === 'x-lunixi-skip-auto-auth'), `${portalItem.name} is signed`);
+      }
+      const emailChange = portalEntries[1].item.request;
+      assert.equal(createRequest(portalEntries[1].item).url, '{{base_url}}/api/portal/v1/wallet/auth/email-change');
+      const emailChangeKey = emailChange.header.find((h) => h.key === 'Idempotency-Key').value.replace('{{$guid}}', crypto.randomUUID());
+      assert.match(emailChangeKey, /^[A-Za-z0-9_-]{16,64}$/, 'the e-mail change key fits the gateway pattern');
+      assert.deepEqual(Object.keys(JSON.parse(emailChange.body.raw)).sort(), ['locale', 'newEmail', 'password']);
+      for (const entry of entries) await runItem(collection, entry, environment);
+
+      const hit = gateway.received.find((received) => received.url === '/api/portal/v1/wallet/me');
+      const refreshed = gateway.walletIssued.filter((step) => step.route === 'POST /customer-sessions/refresh').pop();
+      assert.equal(hit.verdict, 'OK', 'the Ed25519 signature of the merchant key verifies');
+      assert.equal(hit.authorization, `Bearer ${refreshed.accessToken}`, 'Bearer is the latest customer access token, not the merchant token');
+      assert.equal(hit.bearer, false, 'the merchant access token is not sent');
+      const emailHit = gateway.received.find((received) => received.url === '/api/portal/v1/wallet/auth/email-change');
+      assert.equal(emailHit.verdict, 'OK', 'the e-mail change start is signed with its body digest');
+      assert.equal(emailHit.authorization, `Bearer ${refreshed.accessToken}`);
+      const revoke = gateway.received[gateway.received.length - 1];
+      assert.equal(revoke.method, 'DELETE', 'revoke runs last');
+    } finally {
+      await teardown();
+    }
   });
 }
 
@@ -1719,12 +1881,17 @@ for (const profile of ['standalone', 'local-signer']) {
         const unknown = [...query.keys()].filter((key) => !(route.query || []).includes(key));
         assert.deepEqual(unknown, [], `${name}: query fields the gateway would reject with 400`);
         for (const [key, value] of query) assert.notEqual(value, '', `${name}: ${key} is sent empty`);
-        if (route.method === 'GET') {
+        if (route.method === 'GET' || route.method === 'DELETE') {
           assert.equal(hit.raw, '', `${name}: no body`);
           continue;
         }
         const body = JSON.parse(hit.raw);
         const allowed = [...route.required, ...route.optional];
+        if (['createTransfer', 'previewTransfer'].includes(name)) {
+          const receivers = ['receiverIban', 'recipientId', 'receiverAccountId'].filter((key) => body[key] !== undefined);
+          assert.equal(receivers.length, 1, `${name}: exactly one receiver field`);
+        }
+        if (name === 'updateTransferRecipient') assert.ok(body.name !== undefined || body.nickname !== undefined, `${name}: changes something`);
         assert.deepEqual(Object.keys(body).filter((key) => !allowed.includes(key)), [], `${name}: body fields the gateway would reject with 400`);
         assert.deepEqual(route.required.filter((key) => body[key] === undefined || body[key] === ''), [], `${name}: required body fields`);
         assert.doesNotMatch(hit.raw, /\{\{/, `${name}: every variable is resolved`);
@@ -1761,6 +1928,12 @@ function sanctionFolder(collection) {
   return folder;
 }
 
+// Every request of the Sanction folder, the Bulk Screening subfolder included, in run order.
+function sanctionEntries(collection) {
+  const folder = sanctionFolder(collection);
+  return requestItems(folder.item, [folder]);
+}
+
 function sanctionRouteOf(method, pathOnly) {
   const names = Object.keys(SANCTION_ROUTES).filter((routeName) => {
     const route = SANCTION_ROUTES[routeName];
@@ -1778,19 +1951,31 @@ function checkSanctionBody(routeName, body) {
   if (route.anyOf) {
     assert.ok(route.anyOf.some((key) => body[key] !== undefined && body[key] !== '' && !(Array.isArray(body[key]) && body[key].length === 0)), `${routeName}: one of ${route.anyOf}`);
   }
-  for (const [key, value] of Object.entries(body)) {
-    const nested = SANCTION_NESTED_FIELDS[`${routeName}.${key}`];
+  checkSanctionLevel(routeName, routeName, body);
+}
+
+// Nested lists and objects at any depth (`appendBatchRows.rows.identifiers`), as the SDK checks them.
+function checkSanctionLevel(spec, label, level) {
+  for (const [key, value] of Object.entries(level)) {
+    const nested = SANCTION_NESTED_FIELDS[`${spec}.${key}`];
     if (nested) {
-      assert.ok(Array.isArray(value), `${routeName}.${key} is a list`);
-      value.forEach((row, index) => {
-        const rowAllowed = [...nested.required, ...nested.optional];
-        assert.deepEqual(Object.keys(row).filter((field) => !rowAllowed.includes(field)), [], `${routeName}.${key}[${index}]: fields`);
-        assert.deepEqual(nested.required.filter((field) => row[field] === undefined || row[field] === ''), [], `${routeName}.${key}[${index}]: required fields`);
-      });
+      const rowAllowed = [...nested.required, ...nested.optional];
+      const checkRow = (row, where) => {
+        assert.ok(row && typeof row === 'object' && !Array.isArray(row), `${where} is an object`);
+        assert.deepEqual(Object.keys(row).filter((field) => !rowAllowed.includes(field)), [], `${where}: fields`);
+        assert.deepEqual(nested.required.filter((field) => row[field] === undefined || row[field] === ''), [], `${where}: required fields`);
+        checkSanctionLevel(`${spec}.${key}`, where, row);
+      };
+      if (nested.object) {
+        checkRow(value, `${label}.${key}`);
+      } else {
+        assert.ok(Array.isArray(value), `${label}.${key} is a list`);
+        value.forEach((row, index) => checkRow(row, `${label}.${key}[${index}]`));
+      }
     }
-    const values = SANCTION_VALUE_SETS[`${routeName}.${key}`];
+    const values = SANCTION_VALUE_SETS[`${spec}.${key}`];
     if (values) {
-      for (const entry of Array.isArray(value) ? value : [value]) assert.ok(values.includes(entry), `${routeName}.${key}: ${entry} is one of ${values}`);
+      for (const entry of Array.isArray(value) ? value : [value]) assert.ok(values.includes(entry), `${label}.${key}: ${entry} is one of ${values}`);
     }
   }
 }
@@ -1802,7 +1987,10 @@ test('the Sanction folder is the same in both payment collections', () => {
 
 test('every variable the Sanction folder uses is declared in both environment templates', () => {
   const used = new Set(JSON.stringify(sanctionFolder(loadCollection('standalone'))).match(/\{\{sanction_[a-z_]+\}\}/g).map((token) => token.slice(2, -2)));
-  assert.deepEqual([...used].sort(), ['sanction_entity_id', 'sanction_screening_request_id']);
+  assert.deepEqual([...used].sort(), [
+    'sanction_actor_id', 'sanction_batch_id', 'sanction_entity_id', 'sanction_estimate_amount_minor',
+    'sanction_screening_request_id', 'sanction_upload_id', 'sanction_upload_part_etag',
+  ]);
   for (const template of Object.values(ENVIRONMENT_TEMPLATES)) {
     const declared = new Set(JSON.parse(fs.readFileSync(path.join(POSTMAN_DIR, template), 'utf8')).values.map((v) => v.key));
     for (const name of used) assert.ok(declared.has(name), `${template} declares ${name}`);
@@ -1811,13 +1999,22 @@ test('every variable the Sanction folder uses is declared in both environment te
 
 test('the Sanction folder has one request per route and envelope examples with sanction codes', () => {
   const folder = sanctionFolder(loadCollection('standalone'));
-  const routes = folder.item.map((item) => sanctionRouteOf(item.request.method, createRequest(item).url.replace(/^\{\{base_url\}\}/, '').split('?')[0]));
+  const items = requestItems(folder.item).map((entry) => entry.item);
+  const routes = items.map((item) => sanctionRouteOf(item.request.method, createRequest(item).url.replace(/^\{\{base_url\}\}/, '').split('?')[0]));
   assert.deepEqual([...routes].sort(), Object.keys(SANCTION_ROUTES).sort(), 'every route once, no extras');
-  assert.ok(!JSON.stringify(folder).includes('/report'), 'the screening report PDF is panel-session only');
-  for (const item of folder.item) {
+  assert.doesNotMatch(JSON.stringify(folder), /\/screening\/[^/"\s]+\/report/, 'the screening report PDF is panel-session only');
+  const bulk = folder.item.find((node) => node.name === 'Bulk Screening');
+  assert.ok(bulk && Array.isArray(bulk.item), 'the bulk screening routes are in the Bulk Screening subfolder');
+  for (const item of bulk.item) assert.match(createRequest(item).url, /^\{\{base_url\}\}\/api\/v1\/sanction\/(lists|batches)/, `${item.name} is a bulk screening route`);
+  items.forEach((item, index) => {
+    const route = SANCTION_ROUTES[routes[index]];
+    const header = (key) => (item.request.header || []).find((h) => h.key.toLowerCase() === key);
+    assert.equal(Boolean(header('idempotency-key')), Boolean(route.idempotencyKey), `${item.name}: Idempotency-Key only where the route takes one`);
+    assert.equal(header('x-actor-id') ? header('x-actor-id').value : undefined, route.actorId ? '{{sanction_actor_id}}' : undefined, `${item.name}: X-Actor-Id only on the writes`);
+  });
+  for (const item of items) {
     assert.ok(item.response.length > 0, `${item.name} has an example response`);
     assert.ok(scriptOf(item, 'test'), `${item.name}: has a 2xx test`);
-    assert.equal((item.request.header || []).some((h) => h.key.toLowerCase() === 'idempotency-key'), false, `${item.name}: no Idempotency-Key`);
     for (const example of item.response) {
       const where = `${item.name} › ${example.name}`;
       const body = JSON.parse(example.body);
@@ -1840,18 +2037,20 @@ for (const profile of ['standalone', 'local-signer']) {
     const { gateway, environment, teardown } = await setUp(profile);
     try {
       const collection = loadCollection(profile);
-      const folder = sanctionFolder(collection);
+      const entries = sanctionEntries(collection);
       const tests = [];
-      for (const item of folder.item) tests.push(...(await runItem(collection, { item, trail: [folder] }, environment)).tests);
+      for (const entry of entries) tests.push(...(await runItem(collection, entry, environment)).tests);
 
       const hits = gateway.received;
-      assert.equal(hits.length, folder.item.length, 'every request of the folder reached the stand-in');
+      assert.equal(hits.length, entries.length, 'every request of the folder reached the stand-in');
       for (const hit of hits) {
         const pathOnly = hit.url.split('?')[0];
         const name = sanctionRouteOf(hit.method, pathOnly);
         const route = SANCTION_ROUTES[name];
         assert.ok(hit.bearer, `${name}: carries the minted access token`);
-        assert.equal(hit.idempotencyKey, undefined, `${name}: no Idempotency-Key`);
+        if (route.idempotencyKey) assert.match(hit.idempotencyKey || '', /^[\x21-\x7E]{8,160}$/, `${name}: a resolved Idempotency-Key`);
+        else assert.equal(hit.idempotencyKey, undefined, `${name}: no Idempotency-Key`);
+        assert.equal(hit.actorId, route.actorId ? SANCTION_IDS.actor : undefined, `${name}: X-Actor-Id only on the writes`);
         const query = new URL(hit.url, 'http://stand-in').searchParams;
         assert.deepEqual([...query.keys()].filter((key) => !(route.query || []).includes(key)), [], `${name}: query fields the route does not take`);
         for (const [key, value] of query) assert.notEqual(value, '', `${name}: ${key} is sent empty`);
@@ -1871,6 +2070,15 @@ for (const profile of ['standalone', 'local-signer']) {
         assert.ok(hits.some((hit) => hit.url.startsWith(`/api/v1/sanction/intelligence/${route}/${SANCTION_IDS.matched}?`)), `${route} uses the matched entity`);
       }
       assert.equal(environment.store.get('sanction_entity_id'), SANCTION_IDS.matched, 'the search does not replace a filled entity id');
+      // Bulk screening: every job request reads the job Create Batch opened, Complete Upload the
+      // session's upload id and Submit Batch the amount Get Estimate answered.
+      const batchHits = hits.filter((hit) => /^\/api\/v1\/sanction\/batches\/[^/?]/.test(hit.url));
+      assert.ok(batchHits.length > 0);
+      for (const hit of batchHits) assert.ok(hit.url.startsWith(`/api/v1/sanction/batches/${SANCTION_IDS.batch}`), `${hit.method} ${hit.url} uses the created job`);
+      const complete = hits.find((hit) => hit.url.endsWith('/upload-complete'));
+      assert.deepEqual(JSON.parse(complete.raw), { uploadId: SANCTION_IDS.upload, parts: [{ partNo: 1, etag: SANCTION_IDS.etag }] });
+      const submit = hits.find((hit) => hit.url.endsWith('/submit'));
+      assert.deepEqual(JSON.parse(submit.raw), { confirmEstimate: true, estimateAmountMinor: SANCTION_IDS.estimateAmountMinor });
       assert.equal(environment.store.get('payment_id'), '3f1c2a9e-5b7d-4c1e-9a2b-6d8e0f1a2b3c', 'a sanction id is not a payment');
       assert.deepEqual(tests.filter((t) => t.error), [], "the folder's own assertions pass");
     } finally {
@@ -1883,8 +2091,7 @@ for (const profile of ['standalone', 'local-signer']) {
     try {
       environment.store.set('sanction_entity_id', SANCTION_IDS.pinned);
       const collection = loadCollection(profile);
-      const folder = sanctionFolder(collection);
-      for (const item of folder.item) await runItem(collection, { item, trail: [folder] }, environment);
+      for (const entry of sanctionEntries(collection)) await runItem(collection, entry, environment);
       assert.equal(environment.store.get('sanction_entity_id'), SANCTION_IDS.pinned);
       assert.ok(gateway.received.some((hit) => hit.url.startsWith(`/api/v1/sanction/intelligence/entity-graph/${SANCTION_IDS.pinned}?`)), 'the pinned entity is read');
     } finally {
@@ -2070,6 +2277,10 @@ for (const profile of ['standalone', 'local-signer']) {
         'POST /api/v1/payments/direct/payment',
         'POST /api/v1/payments/direct/payment',
         'POST /api/v1/payments/direct/payment',
+        'POST /api/v1/payments/direct/payment',
+        'POST /api/v1/payments/direct/payment',
+        'POST /api/v1/payments/direct/payment',
+        'POST /api/v1/payments/direct/payment',
       ], 'run order: list, list one method, start, resend, confirm, then the other methods');
       for (const hit of hits) {
         const route = methodRoute(hit);
@@ -2091,14 +2302,26 @@ for (const profile of ['standalone', 'local-signer']) {
       assert.deepEqual(Object.keys(confirmBody).filter((key) => !PAYMENT_ACTION_CONFIRM_FIELDS.includes(key)), [], 'confirm: never token / checkoutSessionProof');
       assert.deepEqual(confirmBody, { otp: '123456' });
       assert.deepEqual(hits.slice(2).filter((hit) => hit.method === 'POST' && hit.url.endsWith('/direct/payment')).map((hit) => JSON.parse(hit.raw).paymentMethod),
-        ['MOBILE_BILLING', 'WALLET', 'CARD', 'CARD', 'CARD']);
+        ['MOBILE_BILLING', 'WALLET', 'CARD', 'CARD', 'CARD', 'OPEN_BANKING', 'OPEN_BANKING', 'SHOPPING_LOAN', 'BANK_TRANSFER']);
+      // Open banking and shopping loan send the provider and the bank chained from the list;
+      // Request to Pay (OPEN_BANKING with an IBAN) sends no bankCode.
+      const [openBanking, requestToPay, shoppingLoan, bankTransfer] = hits.slice(-4).map((hit) => JSON.parse(hit.raw));
+      assert.equal(requestToPay.openBanking.bankCode, undefined, 'Request to Pay sends no bankCode');
+      assert.ok(typeof requestToPay.openBanking.iban === 'string' && requestToPay.openBanking.iban.length > 0, 'Request to Pay sends the IBAN');
+      // Bank transfer sends only the chained bank: no providerCode in its block.
+      assert.deepEqual(bankTransfer.bankTransfer, { bankCode: '0062' }, 'the first listed bank-transfer bank is chained');
+      assert.deepEqual(openBanking.openBanking, { providerCode: 'COMPAY', bankCode: '0062' }, 'the first listed bank is chained');
+      assert.deepEqual(shoppingLoan.shoppingLoan, { providerCode: 'COMPAY', bankCode: '0062' }, 'the first listed lending bank is chained');
+      assert.ok(Array.isArray(shoppingLoan.basketItems) && shoppingLoan.basketItems.length >= 1 && shoppingLoan.basketItems.length <= 100, 'a shopping loan carries its basket');
+      assert.ok(shoppingLoan.basketItems.every((basketItem) => typeof basketItem.productCategory === 'string'), 'every loan item has a productCategory');
 
       // Chaining: resend targets the action the start opened, confirm the one resend opened.
       const [started, resent] = gateway.methodIssued;
       assert.equal(hits[3].url, `/api/v1/payments/${started.paymentId}/actions/${started.action.id}/resend`);
       assert.equal(hits[4].url, `/api/v1/payments/${resent.paymentId}/actions/${resent.action.id}/confirm`);
-      const redirect = gateway.methodIssued.find((entry) => entry.action.type === 'REDIRECT');
-      assert.equal(environment.store.get('payment_action_redirect_url'), redirect.action.redirect.url, 'the card 3D Secure page is chained');
+      const redirects = gateway.methodIssued.filter((entry) => entry.action.type === 'REDIRECT');
+      assert.equal(redirects.length, 3, 'card 3D Secure, open banking and shopping loan answer with REDIRECT');
+      assert.equal(environment.store.get('payment_action_redirect_url'), redirects.at(-1).action.redirect.url, 'the latest REDIRECT page is chained');
       assert.deepEqual(tests.filter((t) => t.error), [], "the folder's own assertions pass");
       assert.equal(tests.filter((t) => / OTP action returned$/.test(t.name)).length, 2, 'start and resend are checked for an OTP action');
     } finally {
@@ -2131,6 +2354,90 @@ test('the Faturana Yansıt example sends providerCode chained from List Payment 
     await teardown();
   }
 });
+
+// --- Routing Pin folder -----------------------------------------------------------------
+
+// `routing` and the connection rows are the Node SDK's (routing-pin-values.js), so the
+// collection and the SDKs cannot drift apart.
+const { ROUTING_PIN_FIELDS, RoutingPinMode, PAYMENT_CONNECTION_FIELDS } = require('../../node/src/payment/routing-pin-values');
+
+function routingPinFolder(collection) {
+  const folder = collection.item.find((node) => node.name === 'Routing Pin');
+  assert.ok(folder, 'the collection has a Routing Pin folder');
+  return folder;
+}
+
+test('the Routing Pin folder is the same in both payment collections', () => {
+  const [standalone, localSigner] = ['standalone', 'local-signer'].map((profile) => routingPinFolder(loadCollection(profile)));
+  assert.equal(JSON.stringify(localSigner), JSON.stringify(standalone), 'write the folder once, insert it into both collections');
+});
+
+test('every variable the Routing Pin folder uses is declared in both environment templates', () => {
+  const folder = JSON.stringify(routingPinFolder(loadCollection('standalone')));
+  const used = new Set(folder.match(/\{\{routing_[a-z_]+\}\}/g).map((token) => token.slice(2, -2)));
+  assert.deepEqual([...used].sort(), ['routing_credential_id', 'routing_provider_code']);
+  for (const [profile, file] of Object.entries(ENVIRONMENT_TEMPLATES)) {
+    const names = new Set(JSON.parse(fs.readFileSync(path.join(POSTMAN_DIR, file), 'utf8')).values.map((variable) => variable.key));
+    assert.deepEqual([...used].filter((name) => !names.has(name)), [], `${profile} template`);
+  }
+});
+
+test('Routing Pin bodies carry a whitelisted routing object and never a provider name', () => {
+  const folder = routingPinFolder(loadCollection('standalone'));
+  const connectionChain = scriptOf(folder.item[0], 'test');
+  for (const field of PAYMENT_CONNECTION_FIELDS) assert.ok(connectionChain.includes(`'${field}'`), `the list check allows ${field}`);
+  for (const item of folder.item.filter((entry) => entry.request.method === 'POST')) {
+    const body = JSON.parse(item.request.body.raw.replace(/\{\{[^{}]+\}\}/g, '1'));
+    // A payment link takes its pin as `checkout.routing` (not a top-level link field).
+    const routings = [body.routing, body.checkout && body.checkout.routing,
+      ...(Array.isArray(body.legs) ? body.legs.map((leg) => leg.routing) : [])].filter(Boolean);
+    assert.ok(routings.length > 0, `${item.name}: sends routing`);
+    for (const routing of routings) {
+      assert.deepEqual(Object.keys(routing).filter((key) => !ROUTING_PIN_FIELDS.includes(key)), [], `${item.name}: routing fields`);
+      assert.ok(routing.providerCode !== undefined || routing.credentialId !== undefined, `${item.name}: a target`);
+      if (routing.mode !== undefined) assert.ok(Object.values(RoutingPinMode).includes(routing.mode), `${item.name}: mode`);
+    }
+    if (/\/payments\/direct\/payment$/.test(item.request.url)) checkDirectMethodBody(body, item.name);
+    if (/\/payments\/links$/.test(item.request.url)) {
+      const allowed = new Set([...PAYMENT_LINK_CREATE_ONLY_FIELDS, ...PAYMENT_LINK_SPEC_FIELDS]);
+      assert.deepEqual(Object.keys(body).filter((key) => !allowed.has(key)), [], `${item.name}: link create fields`);
+      assert.equal(body.routing, undefined, `${item.name}: the pin is checkout.routing`);
+    }
+    assert.ok(/\{\{routing_(credential_id|provider_code)\}\}/.test(item.request.body.raw), `${item.name}: the target is a variable, not a literal`);
+  }
+});
+
+for (const profile of ['standalone', 'local-signer']) {
+  test(`${profile}: Routing Pin requests are signed and keyed`, async () => {
+    const { gateway, environment, teardown } = await setUp(profile);
+    try {
+      const collection = loadCollection(profile);
+      const folder = routingPinFolder(collection);
+      for (const item of folder.item) await runItem(collection, { item, trail: [folder] }, environment);
+      const hits = gateway.received;
+      assert.equal(hits.length, folder.item.length, 'every request of the folder reached the stand-in once');
+      assert.deepEqual(hits.map((hit) => `${hit.method} ${hit.url}`), [
+        'GET /api/v1/payments/connections',
+        'GET /api/v1/payments/connections?paymentMethod=CARD',
+        'POST /api/v1/payments/direct/payment',
+        'POST /api/v1/payments/direct/payment',
+        'POST /api/v1/payments/intents',
+        'POST /api/v1/bin/installments',
+        'POST /api/v1/payments/links',
+      ]);
+      for (const hit of hits) {
+        assert.equal(hit.verdict, 'OK', `${hit.url}: the API-key signature must verify`);
+        assert.ok(hit.bearer, `${hit.url}: carries the minted access token`);
+      }
+      assert.equal(hits[0].raw, '', 'the list is a read without a body');
+      for (const hit of hits.filter((entry) => entry.url.endsWith('/direct/payment') || entry.url.endsWith('/payments/links'))) {
+        assert.ok(typeof hit.idempotencyKey === 'string' && hit.idempotencyKey.trim().length > 0, `${hit.url}: Idempotency-Key`);
+      }
+    } finally {
+      await teardown();
+    }
+  });
+}
 
 // --- Split Payments folder ----------------------------------------------------------------
 
